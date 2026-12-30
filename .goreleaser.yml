@@ -63,19 +63,6 @@ changelog:
       - Merge pull request
       - Merge branch
 
-brews:
-  - ids:
-      - archives
-    repository:
-      owner: joemiller
-      name: homebrew-taps
-    commit_author:
-      name: joe miller
-      email: yk-attest-verify@joemiller.me
-    directory: Formula
-    homepage: "https://github.com/joemiller/yk-attest-verify"
-    description: "Validate and enforce policy on YubiKey PIV and OpenPGP attestation certificates"
-
 # dockers section temporarily kept - dockers_v2 migration pending
 # TODO: migrate to dockers_v2 once structure is confirmed
 dockers:
