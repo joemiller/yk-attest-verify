@@ -52,6 +52,11 @@ checksum:
 snapshot:
   version_template: "{{ .Tag }}-next"
 
+release:
+  # autotag does not push its tag. GitHub creates it with the release, and
+  # without this setting it uses the latest commit on main.
+  target_commitish: "{{ .Commit }}"
+
 changelog:
   sort: asc
   filters:
