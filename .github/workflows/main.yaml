@@ -61,6 +61,7 @@ jobs:
     # only create a release on main builds:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    environment: release
     # autotag must see the tag of the previous release, so wait for it to finish
     concurrency:
       group: release
