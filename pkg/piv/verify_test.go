@@ -1,10 +1,14 @@
 package piv
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 /* test cases:
@@ -145,6 +149,125 @@ func TestVerify_Policies(t *testing.T) {
 			} else {
 				verifyErrs := err.(VerificationErrors)
 				assert.Equal(t, *tc.expectedErrs, verifyErrs)
+			}
+		})
+	}
+}
+
+// The certificates come from a real YubiKey 5C NFC with firmware 5.8.0. Its attestation signer
+// is issued by "Yubico PIV Attestation B2 1".
+func TestVerifyAttestation_YubiKeyFirmware580(t *testing.T) {
+	signer := readCert(t, "testdata/yubikey-5.8.0/signer.pem")
+	require.Equal(t, "Yubico PIV Attestation B2 1", signer.Issuer.CommonName)
+
+	attestation, err := VerifyAttestation(VerificationRequest{
+		AttestCert:       readCert(t, "testdata/yubikey-5.8.0/attestation.pem"),
+		AttestSignerCert: signer,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, Version{5, 8, 0}, attestation.Version)
+	assert.Equal(t, SlotAuthenticate, attestation.Slot)
+}
+
+func readCert(t *testing.T, path string) *x509.Certificate {
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	b, _ := pem.Decode(data)
+	require.NotNil(t, b)
+	cert, err := x509.ParseCertificate(b.Bytes)
+	require.NoError(t, err)
+	return cert
+}
+
+func TestPIVIntermediates(t *testing.T) {
+	attestInt, err := yubicoAttestationIntermediateB()
+	assert.NoError(t, err)
+
+	ints, err := yubicoPIVIntermediates()
+	assert.NoError(t, err)
+
+	var names []string
+	for _, c := range ints {
+		names = append(names, c.Subject.CommonName)
+		assert.NoError(t, verifySignature(attestInt, c), c.Subject.CommonName)
+	}
+	assert.Contains(t, names, "Yubico PIV Attestation B 1")
+	assert.Contains(t, names, "Yubico PIV Attestation B2 1")
+}
+
+// Each rejected case breaks one link and keeps the other links valid. Every generated
+// certificate at the same level has the same name, so only the signature check can reject it.
+func TestVerifyNewCertChain(t *testing.T) {
+	root := fakeYubiRoot(t)
+	attestInt := fakeAttestSigner(t, root)
+	intB1 := fakeAttestSigner(t, attestInt)
+	intB2 := fakeAttestSigner(t, attestInt)
+
+	otherRoot := fakeYubiRoot(t)
+	otherAttestInt := fakeAttestSigner(t, otherRoot)
+	otherInt := fakeAttestSigner(t, otherAttestInt)
+
+	trustedInts := []*x509.Certificate{intB1.Certificate, intB2.Certificate}
+
+	tests := []struct {
+		name      string
+		attestInt *x509.Certificate
+		ints      []*x509.Certificate
+		signer    *x509.Certificate
+		valid     bool
+	}{
+		{
+			name:      "signer issued by the first intermediate is accepted",
+			attestInt: attestInt.Certificate,
+			ints:      trustedInts,
+			signer:    fakeAttestSigner(t, intB1).Certificate,
+			valid:     true,
+		},
+		{
+			name:      "signer issued by the second intermediate is accepted",
+			attestInt: attestInt.Certificate,
+			ints:      trustedInts,
+			signer:    fakeAttestSigner(t, intB2).Certificate,
+			valid:     true,
+		},
+		{
+			name:      "attestation intermediate not signed by the root is rejected",
+			attestInt: otherAttestInt.Certificate,
+			ints:      []*x509.Certificate{otherInt.Certificate},
+			signer:    fakeAttestSigner(t, otherInt).Certificate,
+		},
+		{
+			name:      "PIV intermediate not signed by the attestation intermediate is rejected",
+			attestInt: attestInt.Certificate,
+			ints:      []*x509.Certificate{intB1.Certificate, otherInt.Certificate},
+			signer:    fakeAttestSigner(t, otherInt).Certificate,
+		},
+		{
+			name:      "signer not signed by a PIV intermediate is rejected",
+			attestInt: attestInt.Certificate,
+			ints:      trustedInts,
+			signer:    fakeAttestSigner(t, otherInt).Certificate,
+		},
+		{
+			name:      "signer issued directly by the attestation intermediate is rejected",
+			attestInt: attestInt.Certificate,
+			ints:      trustedInts,
+			signer:    fakeAttestSigner(t, attestInt).Certificate,
+		},
+		{
+			name:      "empty intermediate list is rejected",
+			attestInt: attestInt.Certificate,
+			signer:    fakeAttestSigner(t, intB1).Certificate,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := verifyNewCertChain(root.Certificate, tc.attestInt, tc.ints, tc.signer)
+			if tc.valid {
+				assert.NoError(t, err)
+			} else {
+				assert.Error(t, err)
 			}
 		})
 	}

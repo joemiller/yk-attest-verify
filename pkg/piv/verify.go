@@ -25,6 +25,7 @@ package piv
 import (
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -108,8 +109,9 @@ func (v *verifier) verify(req VerificationRequest) (*Attestation, error) {
 		goto verifyCert
 	}
 
-	// If old root fails, try the new certificate chain:
+	// If old root fails, try one of the newer certificate chains:
 	// Root -> Attestation Intermediate B 1 -> PIV Attestation B 1 -> Device Signer
+	// Root -> Attestation Intermediate B 1 -> PIV Attestation B2 1 -> Device Signer
 	if err := v.tryNewCertChain(req.AttestSignerCert); err == nil {
 		// New chain verification succeeded
 		goto verifyCert
@@ -196,23 +198,37 @@ func (v *verifier) tryNewCertChain(signerCert *x509.Certificate) error {
 		return err
 	}
 
-	pivInt, err := yubicoPIVIntermediate()
+	pivInts, err := yubicoPIVIntermediates()
 	if err != nil {
 		return err
 	}
 
+	return verifyNewCertChain(newRoot, attestInt, pivInts, signerCert)
+}
+
+func verifyNewCertChain(newRoot, attestInt *x509.Certificate, pivInts []*x509.Certificate, signerCert *x509.Certificate) error {
 	// Verify: new root -> attestation intermediate B
 	if err := verifySignature(newRoot, attestInt); err != nil {
 		return err
 	}
 
-	// Verify: attestation intermediate B -> PIV intermediate
-	if err := verifySignature(attestInt, pivInt); err != nil {
-		return err
+	// Verify: attestation intermediate B -> any PIV intermediate -> attestation signer cert
+	var errs []error
+	for _, pivInt := range pivInts {
+		if err := verifySignature(attestInt, pivInt); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if err := verifySignature(pivInt, signerCert); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		return nil
 	}
-
-	// Verify: PIV intermediate -> attestation signer cert
-	return verifySignature(pivInt, signerCert)
+	if len(errs) == 0 {
+		return errors.New("no PIV intermediate matches the attestation signer certificate")
+	}
+	return errors.Join(errs...)
 }
 
 // yubicoPIVCAPEM is the legacy PEM encoded attestation certificate used by Yubico for PIV keys.
@@ -268,6 +284,8 @@ Vpmq2Sh/xT5HiFuhf4wJb0bK
 // yubicoAttestationIntermediateBPEM is the middle intermediate in the new cert chain.
 // Chain: Root -> Attestation Intermediate B 1 -> PIV Attestation B 1 -> Device Signer
 //
+//	or  Root -> Attestation Intermediate B 1 -> PIV Attestation B2 1 -> Device Signer
+//
 // https://developers.yubico.com/PKI/yubico-intermediate.pem
 const yubicoAttestationIntermediateBPEM = `-----BEGIN CERTIFICATE-----
 MIIDSDCCAjCgAwIBAgIUDqERw+4RnGSggxgUewJFEPDRZ3YwDQYJKoZIhvcNAQEL
@@ -290,12 +308,13 @@ b7KAHAw8PmrWaNPG2kjKerxPEfecivlFawp2RWZvxrVtn3TV2SBxyCJCkXsND05d
 CErVHSJIs+BdtTVNY9AwtyPmnyb0v4mSTzvWdw==
 -----END CERTIFICATE-----`
 
-// yubicoPIVIntermediatePEM contains the PIV intermediate certificate used in the new cert chain.
+// yubicoPIVIntermediateB1PEM is the "Yubico PIV Attestation B 1" intermediate of the new
+// cert chain.
 // This intermediate is signed by Yubico Attestation Intermediate B 1 which is signed by
 // Yubico Attestation Root 1, and signs the device attestation signers.
 //
 // https://developers.yubico.com/PKI/yubico-intermediate.pem
-const yubicoPIVIntermediatePEM = `-----BEGIN CERTIFICATE-----
+const yubicoPIVIntermediateB1PEM = `-----BEGIN CERTIFICATE-----
 MIIDSTCCAjGgAwIBAgIUWVf2oJG+t1qP8t8TicWgJ2KYan4wDQYJKoZIhvcNAQEL
 BQAwLjEsMCoGA1UEAwwjWXViaWNvIEF0dGVzdGF0aW9uIEludGVybWVkaWF0ZSBC
 IDEwIBcNMjQxMjAxMDAwMDAwWhgPOTk5OTEyMzEyMzU5NTlaMCUxIzAhBgNVBAMM
@@ -315,6 +334,36 @@ jC9IZVTXQWhLyP8Ys3p7rb20CO2jJzV94deJ/+AsEb+bnCQImPat1GDKwrBosar+
 BxtU7k6kgkxZ0G384O59GFXqnwkbw2b5HhORvOsX7nhOUhePFufzi1vT1g8Tzbwr
 +TUfTwo2biKHHcI762KGtp8o6Bcv5y8WgExFuWY=
 -----END CERTIFICATE-----`
+
+// yubicoPIVIntermediateB2PEM is the "Yubico PIV Attestation B2 1" intermediate of the new
+// cert chain, added on 2026-05-11. Same position in the chain as B 1.
+//
+// https://github.com/Yubico/developers.yubico.com/commit/dd8f4b5cd6d6a0aad5510e8ca76c6bb5ecf71ad9
+const yubicoPIVIntermediateB2PEM = `-----BEGIN CERTIFICATE-----
+MIIDRjCCAjCgAwIBAgIUM6Hs259YBTYRAMg98ZZlv/CDyO0wCwYJKoZIhvcNAQEL
+MC4xLDAqBgNVBAMMI1l1YmljbyBBdHRlc3RhdGlvbiBJbnRlcm1lZGlhdGUgQiAx
+MCAXDTI1MDgwMTAwMDAwMFoYDzk5OTkxMjMxMjM1OTU5WjAmMSQwIgYDVQQDDBtZ
+dWJpY28gUElWIEF0dGVzdGF0aW9uIEIyIDEwggEiMA0GCSqGSIb3DQEBAQUAA4IB
+DwAwggEKAoIBAQCxqNa82XHPD/QMqYffF8K4a9aoJIV7SU9NKXu3hBh+6nF0/HPP
+UtSu/ChTdPoCk1Li2Sz7gkWzijJVCCSo6uRgRT2sUoTb8xjKo80N5QxAC3TVNRpA
+lGh4Ba5KxamnXrf6s78tB73oTlTkMBUehVwvbQZGRpst00w58SxDP0nF7rO6qF+h
+8M+kV4ycd8zUssMq6yxWhDAUZ+gT4l0SwvBEvUiJ8q7phFGJPyMjrKy1bifC50GW
+xdLLJq7WRswaNxOsQ8hqJVRsoQ9pnZDCvo2WRkTzi3UrPPp5Soyy+aUOlNs0gwFu
+07H75Gnswet+wffpeDFXZM2ITH3SN0LrpairAgMBAAGjZjBkMB0GA1UdDgQWBBSe
+IRwEGD3d5SgceJxQn/ztOZHuVjAfBgNVHSMEGDAWgBTqt0KQngx7ZHrbVHwDunxO
+n9ihYTASBgNVHRMBAf8ECDAGAQH/AgEBMA4GA1UdDwEB/wQEAwIBhjALBgkqhkiG
+9w0BAQsDggEBAKK+IxeMsYsfqbLZ/Ld82tHWddLLlbXBaQojmRSDNHlBGbOvuQZg
+rnbafjIEyb+Uv1+TdJnn5cV1P/MBSfJLBPqBuhKZ3lk4460CWRmcIKsxVRe0V5+V
+bGCzLKpWtlrEBVkFTSbBQk4FQNVYw5pR4UzRIambsRyyGsyN0gppGyxyCqAR8/Od
+GI+sUWh+VxFSlSpvaDT9GBGBN6eG0WMAZlEdu9k/tphesazHeK6MvXP6tBnb4DCd
+09DUZeon7D8m1drYyw5kOjqgm1E3HPkNx4856iTdY7nAuVQ++i0hUhaJpc/5HZbw
+wdlqXnmZ+XRIGSDLn2KKoxSWziowEvlU+04=
+-----END CERTIFICATE-----`
+
+var yubicoPIVIntermediatePEMs = []string{
+	yubicoPIVIntermediateB1PEM,
+	yubicoPIVIntermediateB2PEM,
+}
 
 func yubicoCA() (*x509.Certificate, error) {
 	b, _ := pem.Decode([]byte(yubicoPIVCAPEM))
@@ -340,10 +389,18 @@ func yubicoAttestationIntermediateB() (*x509.Certificate, error) {
 	return x509.ParseCertificate(b.Bytes)
 }
 
-func yubicoPIVIntermediate() (*x509.Certificate, error) {
-	b, _ := pem.Decode([]byte(yubicoPIVIntermediatePEM))
-	if b == nil {
-		return nil, fmt.Errorf("failed to decode yubico PIV intermediate pem data")
+func yubicoPIVIntermediates() ([]*x509.Certificate, error) {
+	certs := make([]*x509.Certificate, 0, len(yubicoPIVIntermediatePEMs))
+	for i, p := range yubicoPIVIntermediatePEMs {
+		b, _ := pem.Decode([]byte(p))
+		if b == nil {
+			return nil, fmt.Errorf("failed to decode yubico PIV intermediate #%d pem data", i)
+		}
+		c, err := x509.ParseCertificate(b.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parsing yubico PIV intermediate #%d: %w", i, err)
+		}
+		certs = append(certs, c)
 	}
-	return x509.ParseCertificate(b.Bytes)
+	return certs, nil
 }
