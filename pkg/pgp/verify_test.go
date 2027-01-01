@@ -1,6 +1,7 @@
 package pgp
 
 import (
+	"crypto/x509"
 	"errors"
 	"testing"
 
@@ -204,4 +205,82 @@ func TestOPGPIntermediates(t *testing.T) {
 	}
 	assert.Contains(t, names, "Yubico OPGP Attestation B 1")
 	assert.Contains(t, names, "Yubico OPGP Attestation B2 1")
+}
+
+// Each rejected case breaks one link and keeps the other links valid. Every generated
+// certificate at the same level has the same name, so only the signature check can reject it.
+func TestVerifyNewCertChain(t *testing.T) {
+	root := fakeYubiRoot(t)
+	attestInt := fakeAttestSigner(t, root)
+	intB1 := fakeAttestSigner(t, attestInt)
+	intB2 := fakeAttestSigner(t, attestInt)
+
+	otherRoot := fakeYubiRoot(t)
+	otherAttestInt := fakeAttestSigner(t, otherRoot)
+	otherInt := fakeAttestSigner(t, otherAttestInt)
+
+	trustedInts := []*x509.Certificate{intB1.Certificate, intB2.Certificate}
+
+	tests := []struct {
+		name      string
+		attestInt *x509.Certificate
+		ints      []*x509.Certificate
+		signer    *x509.Certificate
+		valid     bool
+	}{
+		{
+			name:      "signer issued by the first intermediate is accepted",
+			attestInt: attestInt.Certificate,
+			ints:      trustedInts,
+			signer:    fakeAttestSigner(t, intB1).Certificate,
+			valid:     true,
+		},
+		{
+			name:      "signer issued by the second intermediate is accepted",
+			attestInt: attestInt.Certificate,
+			ints:      trustedInts,
+			signer:    fakeAttestSigner(t, intB2).Certificate,
+			valid:     true,
+		},
+		{
+			name:      "attestation intermediate not signed by the root is rejected",
+			attestInt: otherAttestInt.Certificate,
+			ints:      []*x509.Certificate{otherInt.Certificate},
+			signer:    fakeAttestSigner(t, otherInt).Certificate,
+		},
+		{
+			name:      "OPGP intermediate not signed by the attestation intermediate is rejected",
+			attestInt: attestInt.Certificate,
+			ints:      []*x509.Certificate{intB1.Certificate, otherInt.Certificate},
+			signer:    fakeAttestSigner(t, otherInt).Certificate,
+		},
+		{
+			name:      "signer not signed by a OPGP intermediate is rejected",
+			attestInt: attestInt.Certificate,
+			ints:      trustedInts,
+			signer:    fakeAttestSigner(t, otherInt).Certificate,
+		},
+		{
+			name:      "signer issued directly by the attestation intermediate is rejected",
+			attestInt: attestInt.Certificate,
+			ints:      trustedInts,
+			signer:    fakeAttestSigner(t, attestInt).Certificate,
+		},
+		{
+			name:      "empty intermediate list is rejected",
+			attestInt: attestInt.Certificate,
+			signer:    fakeAttestSigner(t, intB1).Certificate,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := verifyNewCertChain(root.Certificate, tc.attestInt, tc.ints, tc.signer)
+			if tc.valid {
+				assert.NoError(t, err)
+			} else {
+				assert.Error(t, err)
+			}
+		})
+	}
 }

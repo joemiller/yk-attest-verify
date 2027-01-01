@@ -198,6 +198,10 @@ func (v *verifier) tryNewCertChain(signerCert *x509.Certificate) error {
 		return err
 	}
 
+	return verifyNewCertChain(newRoot, attestInt, opgpInts, signerCert)
+}
+
+func verifyNewCertChain(newRoot, attestInt *x509.Certificate, opgpInts []*x509.Certificate, signerCert *x509.Certificate) error {
 	// Verify: new root -> attestation intermediate B
 	if err := verifySignature(newRoot, attestInt); err != nil {
 		return err
